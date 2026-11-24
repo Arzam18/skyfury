@@ -1,0 +1,12 @@
+# Build products
+/skyfury
+/skyfury-*
+*.exe
+*.o
+*.gcda
+/pgo_data/
+*.log
+
+# Networks: only the shipped one is tracked
+*.npz
+!nets/*.npz
