@@ -1,0 +1,221 @@
+name: Build Android ARM64 NEON DotProd
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Build Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential make curl unzip python3 file binutils
+
+      - name: Verify Repository NNUE Network
+        run: |
+          set -euo pipefail
+
+          NET="nets/skyfury-net.npz"
+          if [ ! -s "$NET" ]; then
+            echo "::error::Expected embedded network is missing from this repository: $NET"
+            echo "This workflow intentionally uses the network already stored in your fork; it does not download or replace it."
+            exit 1
+          fi
+
+          # A valid .npz is a ZIP archive containing NumPy .npy arrays.
+          # This also rejects a Git LFS pointer that was not materialized by checkout.
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import BadZipFile, ZipFile, is_zipfile
+
+          network = Path("nets/skyfury-net.npz")
+          if not is_zipfile(network):
+              raise SystemExit("ERROR: network is not a valid .npz ZIP archive; check whether Git LFS content was downloaded")
+          try:
+              with ZipFile(network) as archive:
+                  arrays = [name for name in archive.namelist() if name.endswith(".npy")]
+                  if not arrays:
+                      raise SystemExit("ERROR: .npz archive contains no .npy arrays")
+                  print("Network arrays:")
+                  for name in arrays:
+                      print(f"  {name}")
+          except BadZipFile as exc:
+              raise SystemExit(f"ERROR: invalid network archive: {exc}")
+          PY
+
+          echo "Using repository network: $NET"
+          echo "Network size: $(stat -c '%s' "$NET") bytes"
+          sha256sum "$NET"
+          file "$NET"
+
+      - name: Install Android NDK r27c
+        run: |
+          set -euo pipefail
+
+          NDK_ARCHIVE="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
+          NDK_ROOT="$RUNNER_TEMP/android-ndk-r27c"
+
+          curl -fL --retry 4 --retry-delay 2 \
+            https://dl.google.com/android/repository/android-ndk-r27c-linux.zip \
+            -o "$NDK_ARCHIVE"
+
+          if [ ! -s "$NDK_ARCHIVE" ]; then
+            echo "::error::Android NDK archive download failed"
+            exit 1
+          fi
+
+          unzip -q "$NDK_ARCHIVE" -d "$RUNNER_TEMP"
+
+          ANDROID_CXX="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+          ANDROID_READELF="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          ANDROID_OBJDUMP="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+
+          test -x "$ANDROID_CXX"
+          test -x "$ANDROID_READELF"
+          test -x "$ANDROID_OBJDUMP"
+
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_CXX=$ANDROID_CXX" >> "$GITHUB_ENV"
+          echo "ANDROID_READELF=$ANDROID_READELF" >> "$GITHUB_ENV"
+          echo "ANDROID_OBJDUMP=$ANDROID_OBJDUMP" >> "$GITHUB_ENV"
+
+          "$ANDROID_CXX" --version
+
+      - name: Build Skyfury for Android ARM64 NEON DotProd
+        run: |
+          set -euo pipefail
+
+          # Keep the tracked fork network. The Makefile embeds nets/skyfury-net.npz.
+          make clean
+          make -j"$(nproc)" android-neon \
+            CXX="$ANDROID_CXX" \
+            VERSION=2.0 \
+            EMBED_NET=nets/skyfury-net.npz
+
+      - name: Verify Android Binary
+        run: |
+          set -euo pipefail
+
+          BIN="skyfury"
+          if [ ! -s "$BIN" ]; then
+            echo "::error::Android Skyfury binary was not produced"
+            exit 1
+          fi
+
+          mkdir -p dist/bin
+          cp "$BIN" dist/bin/skyfury
+          chmod +x dist/bin/skyfury
+
+          echo "Binary details:"
+          file dist/bin/skyfury
+
+          # The .incbin object must contain the repository network, not only a pointer.
+          NET_SIZE="$(stat -c '%s' nets/skyfury-net.npz)"
+          EMBED_OBJ_SIZE="$(stat -c '%s' embedded_net.o)"
+          if [ "$EMBED_OBJ_SIZE" -lt "$NET_SIZE" ]; then
+            echo "::error::Embedded object is smaller than the network file"
+            exit 1
+          fi
+          echo "Embedded network object: $EMBED_OBJ_SIZE bytes (network: $NET_SIZE bytes)"
+
+          echo "Checking ELF architecture and PIE..."
+          "$ANDROID_READELF" -hW dist/bin/skyfury | grep -E 'Class:|Data:|Machine:|Type:'
+
+          "$ANDROID_READELF" -hW dist/bin/skyfury | grep -q 'Machine:.*AArch64' || {
+            echo "::error::Binary is not AArch64"
+            exit 1
+          }
+
+          "$ANDROID_READELF" -hW dist/bin/skyfury | grep -q 'Type:.*DYN' || {
+            echo "::error::Binary is not a PIE executable"
+            exit 1
+          }
+
+          "$ANDROID_READELF" -lW dist/bin/skyfury | grep -Fq \
+            'Requesting program interpreter: /system/bin/linker64' || {
+              echo "::error::Android linker64 interpreter not found"
+              exit 1
+            }
+
+          echo "Checking 16 KiB PT_LOAD alignment..."
+          mapfile -t LOAD_ALIGNMENTS < <("$ANDROID_READELF" -lW dist/bin/skyfury | awk '$1 == "LOAD" { print $NF }')
+          if [ "${#LOAD_ALIGNMENTS[@]}" -eq 0 ]; then
+            echo "::error::No PT_LOAD segments found"
+            exit 1
+          fi
+
+          for ALIGN in "${LOAD_ALIGNMENTS[@]}"; do
+            if (( ALIGN < 0x4000 )); then
+              echo "::error::PT_LOAD alignment is below 16 KiB: $ALIGN"
+              exit 1
+            fi
+          done
+
+          echo "Checking C++ runtime dependency..."
+          if "$ANDROID_READELF" -dW dist/bin/skyfury | grep -q 'libc++_shared.so'; then
+            echo "::error::Unexpected libc++_shared.so dependency; expected the static C++ runtime"
+            exit 1
+          fi
+
+          echo "Checking generated NEON and DotProd instructions..."
+          "$ANDROID_OBJDUMP" -d dist/bin/skyfury > "$RUNNER_TEMP/skyfury-disassembly.txt"
+
+          grep -Eq '\bsdot\b' "$RUNNER_TEMP/skyfury-disassembly.txt" || {
+            echo "::error::ARM DotProd SDOT instructions were not found"
+            exit 1
+          }
+
+          grep -Eq '\bfmla\b|\badd[[:space:]]+v[0-9]+\.' "$RUNNER_TEMP/skyfury-disassembly.txt" || {
+            echo "::error::NEON vector instructions were not found"
+            exit 1
+          }
+
+          echo "AArch64 PIE, Android linker, 16 KiB alignment, static C++ runtime, NEON, and SDOT checks passed."
+          ls -lh dist/bin/skyfury
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # GitHub's standard runner is x86_64 and cannot execute the Android ARM64 binary.
+      # Build a temporary host binary with the same repository network for functional UCI tests.
+      - name: Build Host Test Binary
+        run: |
+          set -euo pipefail
+          make clean
+          make -j"$(nproc)" \
+            TARGET=skyfury-host \
+            CXX=g++ \
+            VERSION=2.0 \
+            ARCH="-march=x86-64-v3 -mtune=haswell" \
+            LDFLAGS="-lz -pthread" \
+            RELEASE_LDFLAGS="-s" \
+            EMBED_NET=nets/skyfury-net.npz
+
+      - name: Install UCI Test Dependency
+        run: python -m pip install python-chess
+
+      - name: Run Host Perft Verification
+        run: ./skyfury-host perft 4
+
+      - name: Run Host UCI Checks
+        run: python tests/uci_checks.py ./skyfury-host
+
+      - name: Upload Android Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skyfury-Android-ARM64-NEON-DotProd
+          path: dist/bin/skyfury
+          if-no-files-found: error
+          retention-days: 14
