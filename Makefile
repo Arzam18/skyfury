@@ -1,5 +1,5 @@
 CXX      ?= g++
-# ARCH: -march=native for a local build. Release builds (make release) use fixed targets; Skyfury needs AVX2.
+# ARCH: -march=native for a local x86 build. Official x86 release targets use AVX2; this fork also has an Android ARM64 NEON + DotProd target.
 ARCH     ?= -march=native
 CXXFLAGS ?= -std=c++20 -O3 $(ARCH) -flto=auto -fno-math-errno -funroll-loops -Wall -Wextra -Wno-unused-parameter
 VERSION  ?= 2.0
@@ -75,8 +75,14 @@ release:
 release-avx512:
 	$(MAKE) -B TARGET=skyfury-$(VERSION)-avx512$(EXE) ARCH="-march=x86-64-v4 -mavx512vnni -mtune=icelake-server" RELEASE_LDFLAGS=-s
 
+# Android ARM64 build for armv8.2-A NEON + DotProd. Supply the NDK clang++ as CXX.
+# The repository's nets/skyfury-net.npz is embedded in the resulting standalone engine.
+android-neon:
+	@test -s nets/skyfury-net.npz || { echo "ERROR: nets/skyfury-net.npz is missing"; exit 1; }
+	$(MAKE) -B TARGET=skyfury ARCH="-march=armv8.2-a+dotprod -mtune=cortex-a76" LDFLAGS="-lz" RELEASE_LDFLAGS="-static-libstdc++ -Wl,-z,max-page-size=16384 -s"
+
 clean:
 	$(RM_CMD)
 	$(RMDIR_PGO)
 
-.PHONY: all pgo release release-avx512 clean
+.PHONY: all pgo release release-avx512 android-neon clean

@@ -74,8 +74,17 @@ make
 
 ### macOS
 
-Untested. Intel Macs may build with Homebrew GCC (`make CXX=g++-14`). Apple Silicon Macs are not supported:
-Skyfury's evaluation uses x86 AVX2 instructions.
+Untested. Intel Macs may build with Homebrew GCC (`make CXX=g++-14`). Apple Silicon Macs are not covered by the upstream x86 release targets.
+
+### Android ARM64 (NEON + DotProd port)
+
+This fork includes an Android ARM64 implementation of the NNUE inference path using AArch64 NEON, with SDOT acceleration when the compiler target enables DotProd. Build it with Android NDK r27c (API 24) and the repository's embedded network:
+
+```bash
+make android-neon CXX=/path/to/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++
+```
+
+The build expects `nets/skyfury-net.npz` to be present in the repository. It is embedded in the executable, so no separate network file is required at runtime. This Android target is distinct from the x86 `release` targets below.
 
 ### Build options
 

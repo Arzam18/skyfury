@@ -1,0 +1,43 @@
+Skyfury Android ARM64 NEON + DotProd port
+
+Modified/added files relative to the uploaded upstream archive:
+
+1. src/types.h
+   - Avoid including x86 intrinsics on AArch64.
+
+2. src/nnue.h
+   - Add AArch64 NEON implementations for NNUE accumulator operations,
+     incremental refresh, threat residual evaluation, quantization, sparse
+     int8 dot products, and floating-point output layers.
+   - Use SDOT when the target enables ARM DotProd; retain a NEON fallback.
+   - Preserve the existing x86 AVX2, AVX-VNNI, and AVX-512 paths.
+   - Use posix_memalign for Android aligned allocation.
+
+3. Makefile
+   - Add the android-neon target for Android ARM64 NEON + DotProd.
+   - Require the repository's nets/skyfury-net.npz and embed it in the binary.
+
+4. .github/workflows/android.yml
+   - Build with Android NDK r27c, API 24, ARM64, NEON + DotProd.
+   - Use the network already committed in the repository; do not download
+     or replace it.
+   - Verify AArch64 PIE, Android linker, 16 KiB load alignment, static C++
+     runtime, NEON, and SDOT instructions.
+   - Build a separate x86 host test executable and run perft/UCI checks on
+     the GitHub-hosted x86 runner (never attempt to execute the Android ELF
+     on the x86 runner).
+
+5. README.md
+   - Document the Android ARM64 build target and network requirement.
+
+6. ANDROID-ARM64-NEON-PORT.md
+   - Port design and verification notes.
+
+7. ANDROID-ARM64-NEON-CHANGELOG.txt
+   - This file.
+
+No neural-network file is added to this package. The user's repository must
+contain nets/skyfury-net.npz, as expected by the original Makefile.
+
+No chess search, move-generation, UCI, or network-format behavior is
+intentionally changed.
