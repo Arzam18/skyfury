@@ -17,7 +17,18 @@
 #include "types.h"
 #include "board.h"
 #include "npz_io.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define SKYFURY_NEON 1
+#elif defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
 #include <immintrin.h>
+#define SKYFURY_NEON 0
+#else
+#define SKYFURY_NEON 0
+#endif
+#ifndef SKYFURY_NEON
+#define SKYFURY_NEON 0
+#endif
 #include <vector>
 #include <memory>
 #include <type_traits>
@@ -206,6 +217,10 @@ struct AlignedBuf {
         if (bytes == 0) bytes = 64;
 #if defined(_WIN32)
         ptr = static_cast<T*>(_aligned_malloc(bytes, 64));
+#elif defined(__ANDROID__)
+        void* mem = nullptr;
+        if (::posix_memalign(&mem, 64, bytes) != 0) mem = nullptr;
+        ptr = static_cast<T*>(mem);
 #else
         ptr = static_cast<T*>(std::aligned_alloc(64, bytes));
 #endif
@@ -551,10 +566,15 @@ public:
         for (int i = 0; i < H; i += 32)
             _mm512_store_si512(reinterpret_cast<__m512i*>(dst + i),
                                _mm512_load_si512(reinterpret_cast<const __m512i*>(src + i)));
-#else
+#elif SKYFURY_NEON
+        for (int i = 0; i < H; i += 8)
+            vst1q_s16(dst + i, vld1q_s16(src + i));
+#elif defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
         for (int i = 0; i < H; i += 16)
             _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i),
                                _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i)));
+#else
+        for (int i = 0; i < H; ++i) dst[i] = src[i];
 #endif
     }
 
@@ -565,12 +585,17 @@ public:
             __m512i b = _mm512_load_si512(reinterpret_cast<const __m512i*>(w + i));
             _mm512_store_si512(reinterpret_cast<__m512i*>(dst + i), _mm512_add_epi16(a, b));
         }
-#else
+#elif SKYFURY_NEON
+        for (int i = 0; i < H; i += 8)
+            vst1q_s16(dst + i, vaddq_s16(vld1q_s16(dst + i), vld1q_s16(w + i)));
+#elif defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
         for (int i = 0; i < H; i += 16) {
             __m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + i));
             __m256i b = _mm256_load_si256(reinterpret_cast<const __m256i*>(w + i));
             _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_add_epi16(a, b));
         }
+#else
+        for (int i = 0; i < H; ++i) dst[i] = static_cast<int16_t>(static_cast<uint16_t>(dst[i]) + static_cast<uint16_t>(w[i]));
 #endif
     }
 
@@ -581,12 +606,17 @@ public:
             __m512i b = _mm512_load_si512(reinterpret_cast<const __m512i*>(w + i));
             _mm512_store_si512(reinterpret_cast<__m512i*>(dst + i), _mm512_sub_epi16(a, b));
         }
-#else
+#elif SKYFURY_NEON
+        for (int i = 0; i < H; i += 8)
+            vst1q_s16(dst + i, vsubq_s16(vld1q_s16(dst + i), vld1q_s16(w + i)));
+#elif defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
         for (int i = 0; i < H; i += 16) {
             __m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + i));
             __m256i b = _mm256_load_si256(reinterpret_cast<const __m256i*>(w + i));
             _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_sub_epi16(a, b));
         }
+#else
+        for (int i = 0; i < H; ++i) dst[i] = static_cast<int16_t>(static_cast<uint16_t>(dst[i]) - static_cast<uint16_t>(w[i]));
 #endif
     }
 
@@ -599,13 +629,21 @@ public:
             v = _mm512_sub_epi16(v, _mm512_load_si512(reinterpret_cast<const __m512i*>(w_sub + i)));
             _mm512_store_si512(reinterpret_cast<__m512i*>(dst + i), v);
         }
-#else
+#elif SKYFURY_NEON
+        for (int i = 0; i < H; i += 8) {
+            int16x8_t v = vaddq_s16(vld1q_s16(src + i), vld1q_s16(w_add + i));
+            v = vsubq_s16(v, vld1q_s16(w_sub + i));
+            vst1q_s16(dst + i, v);
+        }
+#elif defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
         for (int i = 0; i < H; i += 16) {
             __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
             v = _mm256_add_epi16(v, _mm256_load_si256(reinterpret_cast<const __m256i*>(w_add + i)));
             v = _mm256_sub_epi16(v, _mm256_load_si256(reinterpret_cast<const __m256i*>(w_sub + i)));
             _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v);
         }
+#else
+        for (int i = 0; i < H; ++i) dst[i] = static_cast<int16_t>(static_cast<uint16_t>(src[i]) + static_cast<uint16_t>(w_add[i]) - static_cast<uint16_t>(w_sub[i]));
 #endif
     }
 
@@ -619,7 +657,14 @@ public:
             v = _mm512_sub_epi16(v, _mm512_load_si512(reinterpret_cast<const __m512i*>(w_sub2 + i)));
             _mm512_store_si512(reinterpret_cast<__m512i*>(dst + i), v);
         }
-#else
+#elif SKYFURY_NEON
+        for (int i = 0; i < H; i += 8) {
+            int16x8_t v = vaddq_s16(vld1q_s16(src + i), vld1q_s16(w_add + i));
+            v = vsubq_s16(v, vld1q_s16(w_sub1 + i));
+            v = vsubq_s16(v, vld1q_s16(w_sub2 + i));
+            vst1q_s16(dst + i, v);
+        }
+#elif defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
         for (int i = 0; i < H; i += 16) {
             __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
             v = _mm256_add_epi16(v, _mm256_load_si256(reinterpret_cast<const __m256i*>(w_add + i)));
@@ -627,6 +672,8 @@ public:
             v = _mm256_sub_epi16(v, _mm256_load_si256(reinterpret_cast<const __m256i*>(w_sub2 + i)));
             _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v);
         }
+#else
+        for (int i = 0; i < H; ++i) dst[i] = static_cast<int16_t>(static_cast<uint16_t>(src[i]) + static_cast<uint16_t>(w_add[i]) - static_cast<uint16_t>(w_sub1[i]) - static_cast<uint16_t>(w_sub2[i]));
 #endif
     }
 
@@ -746,6 +793,16 @@ public:
             for (int k = 0; k < n_sub; ++k) r0 = _mm512_sub_epi16(r0, _mm512_load_si512(reinterpret_cast<const __m512i*>(sub_ptrs[k] + i)));
             _mm512_store_si512(reinterpret_cast<__m512i*>(slot.acc + i), r0);
             _mm512_store_si512(reinterpret_cast<__m512i*>(dst + i), r0);
+        }
+#elif SKYFURY_NEON
+        for (; i < H; i += 8) {
+            int16x8_t v = vld1q_s16(base_src + i);
+            for (int k = 0; k < n_add; ++k)
+                v = vaddq_s16(v, vld1q_s16(add_ptrs[k] + i));
+            for (int k = 0; k < n_sub; ++k)
+                v = vsubq_s16(v, vld1q_s16(sub_ptrs[k] + i));
+            vst1q_s16(slot.acc + i, v);
+            vst1q_s16(dst + i, v);
         }
 #else
         for (; i + 128 <= H; i += 128) {
@@ -896,6 +953,70 @@ public:
 
     // Compute NNUE v4 threat L2 delta (32 floats) via fast 2-pass att_by[2] + int8 W_th_q (295 KB)
     inline void eval_threat_l2_delta(const Board& b, int ob, float out[32]) const {
+#if SKYFURY_NEON
+        ThreatToBags bags;
+        extract_threats_to_u(b, bags);
+        alignas(16) uint8_t act[2 * NNUE_TH_H];
+
+        const int8_t* W = weights->W_th_q.ptr;
+        const int16_t* bq = weights->b_th_q;
+        const int us = static_cast<int>(b.stm);
+        const int th = us ^ 1;
+
+        auto accum_pack = [&](const uint16_t* toks, int cnt, uint8_t* dst) {
+            int16x8_t accum[8];
+            for (int v = 0; v < 8; ++v) accum[v] = vld1q_s16(bq + v * 8);
+            for (int k = 0; k < cnt; ++k) {
+                const int8_t* row = W + size_t(toks[k]) * NNUE_TH_H;
+                for (int v = 0; v < 8; ++v) {
+                    int8x8_t w8 = vld1_s8(row + v * 8);
+                    accum[v] = vaddq_s16(accum[v], vmovl_s8(w8));
+                }
+            }
+            const int16x8_t zero = vdupq_n_s16(0);
+            const int16x8_t vmax = vdupq_n_s16(NNUE_TH_Q8);
+            const int16x8_t round = vdupq_n_s16(NNUE_TH_SC_ROUND);
+            for (int v = 0; v < 8; ++v) {
+                int16x8_t q = vminq_s16(vmaxq_s16(accum[v], zero), vmax);
+                q = vshrq_n_s16(vaddq_s16(vmulq_s16(q, q), round), NNUE_TH_SC_SHIFT);
+                vst1_u8(dst + v * 8, vmovn_u16(vreinterpretq_u16_s16(q)));
+            }
+        };
+
+        accum_pack(bags.to[us], bags.cnt[us], act);
+        accum_pack(bags.to[th], bags.cnt[th], act + NNUE_TH_H);
+
+        const int8_t* wbase = weights->W2_th_blk_q.ptr + size_t(ob) * NNUE_TH_CHUNKS * 128;
+        const float* dq = weights->w2_th_dequant[ob];
+        alignas(16) int32_t sums[32]{};
+#if defined(__ARM_FEATURE_DOTPROD)
+        int32x4_t acc[8];
+        for (int g = 0; g < 8; ++g) acc[g] = vdupq_n_s32(0);
+        for (int c = 0; c < NNUE_TH_CHUNKS; ++c) {
+            uint32_t packed;
+            std::memcpy(&packed, act + c * 4, sizeof(packed));
+            const int8x16_t av = vreinterpretq_s8_u32(vdupq_n_u32(packed));
+            const int8_t* block = wbase + size_t(c) * 128;
+            for (int g = 0; g < 8; ++g)
+                acc[g] = vdotq_s32(acc[g], av, vld1q_s8(block + g * 16));
+        }
+        for (int g = 0; g < 8; ++g) vst1q_s32(sums + g * 4, acc[g]);
+#else
+        for (int c = 0; c < NNUE_TH_CHUNKS; ++c) {
+            const int8_t* block = wbase + size_t(c) * 128;
+            for (int g = 0; g < 32; ++g) {
+                int sum = sums[g];
+                for (int r = 0; r < 4; ++r)
+                    sum += int(act[c * 4 + r]) * int(block[g * 4 + r]);
+                sums[g] = sum;
+            }
+        }
+#endif
+        for (int i = 0; i < 32; i += 4) {
+            float32x4_t v = vmulq_f32(vcvtq_f32_s32(vld1q_s32(sums + i)), vld1q_f32(dq + i));
+            vst1q_f32(out + i, v);
+        }
+#else
         ThreatToBags bags;
         extract_threats_to_u(b, bags);
         alignas(64) uint8_t act[2 * NNUE_TH_H];
@@ -1000,7 +1121,131 @@ public:
         _mm256_store_ps(out + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(a2), _mm256_load_ps(dq + 16)));
         _mm256_store_ps(out + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(a3), _mm256_load_ps(dq + 24)));
 #endif
+#endif // SKYFURY_NEON
     }
+
+#if SKYFURY_NEON
+    // ARM64 NEON implementation. The int8 activation range is [0, 127], so signed
+    // SDOT is exact for the packed four-input blocks used by this network.
+    float evaluate_logit_neon(const Board& b, float* out_att_us, float* out_att_them, float* out_draw_z) {
+        const int H = weights->hidden;
+        const int ob = (weights->n_out_buckets > 1)
+            ? std::min(std::max(0, (popcount(b.occ) - 1) >> 2), weights->n_out_buckets - 1)
+            : 0;
+        const int16_t* raw_us = stack[top].acc[b.stm];
+        const int16_t* raw_them = stack[top].acc[~b.stm];
+
+        alignas(64) uint8_t act[2 * MAX_H]{};
+        alignas(64) uint16_t nnz[(2 * MAX_H) / 4 + 16]{};
+        int nnz_cnt = 0;
+        constexpr int16_t round_bias = static_cast<int16_t>(1 << (NNUE_QA_SHIFT - 1));
+        const int16x8_t zero_i16 = vdupq_n_s16(0);
+        const int16x8_t qa_i16 = vdupq_n_s16(NNUE_QA);
+        const int16x8_t round_i16 = vdupq_n_s16(round_bias);
+        const int16x8_t screlu_round_i16 = vdupq_n_s16(NNUE_SC_ROUND);
+
+        auto quantize = [&](const int16_t* src, uint8_t* dst, int chunk_off) {
+            for (int base = 0; base < H; base += 32) {
+                for (int j = 0; j < 32; j += 8) {
+                    int16x8_t v = vminq_s16(vmaxq_s16(vld1q_s16(src + base + j), zero_i16), qa_i16);
+                    v = vshrq_n_s16(vaddq_s16(v, round_i16), NNUE_QA_SHIFT);
+                    if (weights->act_l1 == 1)
+                        v = vshrq_n_s16(vaddq_s16(vmulq_s16(v, v), screlu_round_i16), NNUE_SC_SHIFT);
+                    vst1_u8(dst + base + j, vmovn_u16(vreinterpretq_u16_s16(v)));
+                }
+                uint32_t mask = 0;
+                for (int c = 0; c < 8; ++c) {
+                    const int k = base + c * 4;
+                    if ((dst[k] | dst[k + 1] | dst[k + 2] | dst[k + 3]) != 0)
+                        mask |= 1u << c;
+                }
+                const uint8_t count = NNZ_TABLE.cnt[mask];
+                for (uint8_t i = 0; i < count; ++i)
+                    nnz[nnz_cnt++] = static_cast<uint16_t>(chunk_off + (base >> 2) + NNZ_TABLE.idx[mask][i]);
+            }
+        };
+        quantize(raw_us, act, 0);
+        quantize(raw_them, act + H, H >> 2);
+
+        const int8_t* W2 = weights->W2_blk_q.ptr + size_t(ob) * weights->w2_bucket_stride;
+        const float* w2_dq = weights->w2_dequant[ob];
+        const float* b2 = weights->b2[ob];
+        const float* W3 = weights->W3[ob];
+        const float* b3 = weights->b3[ob];
+        const float* W4 = weights->W4[ob];
+        const float b4 = weights->b4[ob];
+
+        int32x4_t acc[8];
+        for (int g = 0; g < 8; ++g) acc[g] = vdupq_n_s32(0);
+#if defined(__ARM_FEATURE_DOTPROD)
+        for (int k = 0; k < nnz_cnt; ++k) {
+            const int idx = nnz[k];
+            uint32_t packed;
+            std::memcpy(&packed, act + idx * 4, sizeof(packed));
+            const int8x16_t av = vreinterpretq_s8_u32(vdupq_n_u32(packed));
+            const int8_t* block = W2 + size_t(idx) * 128;
+            for (int g = 0; g < 8; ++g)
+                acc[g] = vdotq_s32(acc[g], av, vld1q_s8(block + g * 16));
+        }
+#else
+        alignas(16) int32_t sums[32]{};
+        for (int k = 0; k < nnz_cnt; ++k) {
+            const int idx = nnz[k];
+            const int8_t* block = W2 + size_t(idx) * 128;
+            for (int out = 0; out < 32; ++out) {
+                int sum = sums[out];
+                for (int r = 0; r < 4; ++r)
+                    sum += int(act[idx * 4 + r]) * int(block[out * 4 + r]);
+                sums[out] = sum;
+            }
+        }
+        for (int g = 0; g < 8; ++g) acc[g] = vld1q_s32(sums + g * 4);
+#endif
+
+        alignas(16) float h1[32];
+        float threat_delta[32];
+        if (weights->has_threat) eval_threat_l2_delta(b, ob, threat_delta);
+        const float32x4_t zero_f = vdupq_n_f32(0.0f);
+        const float32x4_t one_f = vdupq_n_f32(1.0f);
+        for (int g = 0; g < 8; ++g) {
+            const int i = g * 4;
+            float32x4_t f = vfmaq_f32(vld1q_f32(b2 + i), vcvtq_f32_s32(acc[g]), vld1q_f32(w2_dq + i));
+            if (weights->has_threat) f = vaddq_f32(f, vld1q_f32(threat_delta + i));
+            f = vminq_f32(vmaxq_f32(f, zero_f), one_f);
+            if (weights->act_hidden == 1) f = vmulq_f32(f, f);
+            vst1q_f32(h1 + i, f);
+        }
+
+        float32x4_t z[8];
+        for (int g = 0; g < 8; ++g) z[g] = vld1q_f32(b3 + g * 4);
+        for (int i = 0; i < 32; ++i) {
+            if (h1[i] <= 0.0f) continue;
+            const float* row = W3 + i * 32;
+            for (int g = 0; g < 8; ++g)
+                z[g] = vfmaq_n_f32(z[g], vld1q_f32(row + g * 4), h1[i]);
+        }
+        for (int g = 0; g < 8; ++g) {
+            z[g] = vminq_f32(vmaxq_f32(z[g], zero_f), one_f);
+            if (weights->act_hidden == 1) z[g] = vmulq_f32(z[g], z[g]);
+        }
+
+        auto dot_head = [&](const float* w) {
+            float32x4_t sum = vdupq_n_f32(0.0f);
+            for (int g = 0; g < 8; ++g)
+                sum = vfmaq_f32(sum, z[g], vld1q_f32(w + g * 4));
+            return vaddvq_f32(sum);
+        };
+
+        const float logit = dot_head(W4) + b4;
+        if (out_att_us && out_att_them && weights->has_att_head) {
+            *out_att_us = std::max(0.0f, dot_head(weights->W_att_us[ob]) + weights->b_att_us[ob]) * 1000.0f;
+            *out_att_them = std::max(0.0f, dot_head(weights->W_att_them[ob]) + weights->b_att_them[ob]) * 1000.0f;
+        }
+        if (out_draw_z && weights->has_draw_head)
+            *out_draw_z = dot_head(weights->W_draw[ob]) + weights->b_draw[ob];
+        return logit;
+    }
+#endif
 
     // Quantized uint8 x int8 NNZ-sparse L1->L2 (Stockfish blocked-4 broadcast dpbusd, zero hadd!) + FMA L3->L4
     // v2 uses CReLU, v3 adds material buckets and SCReLU, and v4 adds threats before the L2 activation.
@@ -1008,7 +1253,9 @@ public:
                          float* out_draw_z = nullptr) {
         ensure_computed(WHITE, b);
         ensure_computed(BLACK, b);
-
+#if SKYFURY_NEON
+        return evaluate_logit_neon(b, out_att_us, out_att_them, out_draw_z);
+#else
         const int H = weights->hidden;
         const int ob = (weights->n_out_buckets > 1)
             ? std::min(std::max(0, (popcount(b.occ) - 1) >> 2), weights->n_out_buckets - 1)
@@ -1366,6 +1613,7 @@ public:
         }
         return logit;
 #endif
+#endif // SKYFURY_NEON
     }
 };
 
