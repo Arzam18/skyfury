@@ -43,6 +43,9 @@ inline uint32_t BISHOP_OFFSET[64];
 inline Bitboard ROOK_TABLE[102400];
 inline Bitboard BISHOP_TABLE[5248];
 
+// Software PEXT/PDEP fallbacks: the loops follow the Chess Programming Wiki's BMI2 page
+// (https://www.chessprogramming.org/BMI2), which credits the PEXT routine to Gerd Isenberg and the PDEP routine to
+// Ronald de Man.
 inline uint64_t pext_u64(uint64_t val, uint64_t mask) {
 #if defined(__BMI2__)
     return _pext_u64(val, mask);

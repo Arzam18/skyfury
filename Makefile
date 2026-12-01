@@ -2,7 +2,7 @@ CXX      ?= g++
 # ARCH: -march=native for a local build. Release builds (make release) use fixed targets; Skyfury needs AVX2.
 ARCH     ?= -march=native
 CXXFLAGS ?= -std=c++20 -O3 $(ARCH) -flto=auto -fno-math-errno -funroll-loops -Wall -Wextra -Wno-unused-parameter
-VERSION  ?= 1.0
+VERSION  ?= 2.0
 # Reported by the engine as "id name Skyfury <VERSION>". Release builds also strip symbols (RELEASE_LDFLAGS).
 VERSION_FLAG := -DSKYFURY_VERSION=\"$(VERSION)\"
 RELEASE_LDFLAGS ?=
@@ -61,14 +61,16 @@ pgo: $(SRCS) $(HDRS) $(EMBED_OBJ)
 	$(RMDIR_PGO)
 
 # Portable release binaries. All need AVX2 (Intel Haswell 2013+, AMD Zen+).
-#   avx2   : AVX2 + FMA, no BMI2 (safe and fast on every AVX2 CPU, incl. AMD Zen 1/2 where pext is slow)
-#   bmi2   : AVX2 + BMI2 pext move generation (Intel Haswell+ and AMD Zen 3+)
+#   avx2   : x86-64-v3 (AVX2, FMA, BMI1, LZCNT, MOVBE, F16C) without BMI2; for AMD Zen 1/2, where pext is slow
+#   bmi2   : full x86-64-v3 incl. BMI2 pext move generation (Intel Haswell+ and AMD Zen 3+)
+#   vnni   : bmi2 + AVX-VNNI (Intel 12th gen+ / Alder Lake+, AMD Zen 5): the exact, fastest network arithmetic
 #   avx512 : AVX-512 + VNNI (Intel Ice Lake+ / Sapphire Rapids, AMD Zen 4+)
 # 'release' builds only the variants we can test here; 'release-avx512' is optional (needs an AVX-512 CPU to test:
 # it dies with "Illegal instruction" on CPUs without AVX-512, e.g. Intel 12th-14th gen consumer chips).
 release:
 	$(MAKE) -B TARGET=skyfury-$(VERSION)-avx2$(EXE)   ARCH="-march=x86-64-v3 -mno-bmi2 -mtune=haswell" RELEASE_LDFLAGS=-s
 	$(MAKE) -B TARGET=skyfury-$(VERSION)-bmi2$(EXE)   ARCH="-march=x86-64-v3 -mtune=haswell" RELEASE_LDFLAGS=-s
+	$(MAKE) -B TARGET=skyfury-$(VERSION)-vnni$(EXE)   ARCH="-march=x86-64-v3 -mavxvnni -mtune=alderlake" RELEASE_LDFLAGS=-s
 
 release-avx512:
 	$(MAKE) -B TARGET=skyfury-$(VERSION)-avx512$(EXE) ARCH="-march=x86-64-v4 -mavx512vnni -mtune=icelake-server" RELEASE_LDFLAGS=-s

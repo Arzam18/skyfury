@@ -896,7 +896,7 @@ inline std::string format_player_name(const std::string& spec) {
     if (slash != std::string::npos) s = s.substr(slash + 1);
     size_t dot = s.find_last_of('.');
     if (dot != std::string::npos) s = s.substr(0, dot);
-    return (pure ? "PureNeuro-" : "Neuro-") + s;
+    return (pure ? "PureNet-" : "Net-") + s;
 }
 
 inline void compute_elo_stats(double score_a, int n_games, const std::vector<double>& pair_scores,

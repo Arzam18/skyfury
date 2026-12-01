@@ -61,6 +61,87 @@ constexpr float NNUE_QA_F     = static_cast<float>(NNUE_QA);
 constexpr float NNUE_QA_ACT_F = static_cast<float>(NNUE_QA_ACT);
 constexpr float NNUE_QW2_MAX  = 127.0f;
 
+// NNUE v4 (arch_ver = 4): Fast 2-pass leaf TH_u threat residual (H_th = 64, to_u only, int8 W_th = 295 KB = 1 cache line/tok)
+// 16 tokens + bias <= 17 * 127 = 2,159 << 32,767 (zero int16 overflow).
+// VNNI:     ((x*x + 32) >> 6) in [0..252] -> dpbusd (zero saturation)
+// Non-VNNI: ((x*x + 64) >> 7) in [0..126] -> maddubs (126*127*2 = 32,004 < 32,767, zero saturation)
+constexpr int     NNUE_TH_H        = 64;
+constexpr int     NNUE_TH_N_TOK    = 4608; // 6 * 6 * 64 * 2 (enemy attacks + undefended bit)
+constexpr int     NNUE_TH_MAX_TOK  = 16;
+constexpr int     NNUE_TH_CHUNKS   = (2 * NNUE_TH_H) / 4; // 32
+constexpr int16_t NNUE_TH_Q8       = 127;
+constexpr float   NNUE_TH_Q8_F     = 127.0f;
+#if SKYFURY_HAS_VNNI
+constexpr int     NNUE_TH_SC_SHIFT = 6;
+constexpr int16_t NNUE_TH_SC_ROUND = 32;
+#else
+constexpr int     NNUE_TH_SC_SHIFT = 7;
+constexpr int16_t NNUE_TH_SC_ROUND = 64;
+#endif
+
+struct ThreatToBags {
+    uint16_t to[2][NNUE_TH_MAX_TOK];
+    int      cnt[2];
+};
+
+// Collect attacked enemy pieces and each side's full attack map. Preserve the training
+// encoder's order when truncating: pawn directions first, then piece type and source square.
+inline void extract_threats_to_u(const Board& b, ThreatToBags& out) {
+    struct Hits {
+        Bitboard targets;
+        int attacker;
+    };
+    Hits hits[2][NNUE_TH_MAX_TOK];
+    int count[2]{};
+    Bitboard attacked[2]{};
+    for (Color side : {WHITE, BLACK}) {
+        const Bitboard own = b.by_color[side];
+        const Bitboard enemy = b.by_color[~side];
+        auto record = [&](int attacker, Bitboard attacks) {
+            attacked[side] |= attacks;
+            Bitboard targets = attacks & enemy;
+            // Each group supplies at least one token, but later attackers still count as defenders.
+            if (targets && count[side] < NNUE_TH_MAX_TOK)
+                hits[side][count[side]++] = {targets, attacker};
+        };
+        const Bitboard pawns = b.by_type[PAWN] & own;
+        if (side == WHITE) {
+            record(PAWN - 1, (pawns & ~FILE_A_BB) << 7);
+            record(PAWN - 1, (pawns & ~FILE_H_BB) << 9);
+        } else {
+            record(PAWN - 1, (pawns & ~FILE_A_BB) >> 9);
+            record(PAWN - 1, (pawns & ~FILE_H_BB) >> 7);
+        }
+        Bitboard pieces = b.by_type[KNIGHT] & own;
+        while (pieces) record(KNIGHT - 1, attacks::KNIGHT_ATTACKS[pop_lsb(pieces)]);
+        pieces = b.by_type[BISHOP] & own;
+        while (pieces) record(BISHOP - 1, attacks::bishop_attacks(pop_lsb(pieces), b.occ));
+        pieces = b.by_type[ROOK] & own;
+        while (pieces) record(ROOK - 1, attacks::rook_attacks(pop_lsb(pieces), b.occ));
+        pieces = b.by_type[QUEEN] & own;
+        while (pieces) {
+            const int sq = pop_lsb(pieces);
+            record(QUEEN - 1, attacks::bishop_attacks(sq, b.occ) | attacks::rook_attacks(sq, b.occ));
+        }
+        record(KING - 1, attacks::KING_ATTACKS[b.king_sq[side]]);
+    }
+
+    for (Color side : {WHITE, BLACK}) {
+        int n = 0;
+        for (int i = 0; i < count[side] && n < NNUE_TH_MAX_TOK; ++i) {
+            Bitboard targets = hits[side][i].targets;
+            while (targets && n < NNUE_TH_MAX_TOK) {
+                const int sq = pop_lsb(targets);
+                const int victim = b.piece_on[sq] - 1;
+                const int relative_sq = side == WHITE ? sq : (sq ^ 56);
+                const int undefended = ((attacked[~side] >> sq) & 1) == 0;
+                out.to[side][n++] = ((hits[side][i].attacker * 6 + victim) * 64 + relative_sq) * 2 + undefended;
+            }
+        }
+        out.cnt[side] = n;
+    }
+}
+
 // King bucket of a square (same mapping as the training code):
 // (sq & 7) // 2 + (4 if (sq >> 3) >= 2 else 0)
 inline constexpr int king_bucket(int sq) {
@@ -128,6 +209,10 @@ struct AlignedBuf {
 #else
         ptr = static_cast<T*>(std::aligned_alloc(64, bytes));
 #endif
+        if (!ptr) {
+            count = 0;
+            throw std::bad_alloc();
+        }
         std::memset(ptr, 0, bytes);
     }
 
@@ -170,6 +255,19 @@ struct NNUEWeights {
     alignas(64) float b_att_us[NNUE_MAX_OUT_BUCKETS]{};
     alignas(64) float b_att_them[NNUE_MAX_OUT_BUCKETS]{};
 
+    // Optional NNUE v4 threat residual branch (H_th = 64, to_u only, int8 W_th = 295 KB)
+    bool has_threat = false;
+    AlignedBuf<int8_t>  W_th_q;       // (4608, 64) int8 scaled by NNUE_TH_Q8
+    alignas(64) int16_t b_th_q[NNUE_TH_H]{};
+    AlignedBuf<int8_t>  W2_th_blk_q;  // (OB * 32 chunks, 32 outputs, 4 inputs) int8
+    alignas(64) float   w2_th_dequant[NNUE_MAX_OUT_BUCKETS][32]{};
+
+    // Optional draw head (v2.0 experiment): z = W_draw[ob] . h + b_draw[ob] on the same last hidden layer;
+    // draw probability D = 2 min(E, 1-E) sigmoid(z), E = sigmoid(logit). Trained on self-play game outcomes.
+    bool has_draw_head = false;
+    alignas(64) float W_draw[NNUE_MAX_OUT_BUCKETS][32]{};
+    alignas(64) float b_draw[NNUE_MAX_OUT_BUCKETS]{};
+
     void load(const std::string& path) {
         load_arrays(npz::load_npz(path), path);
     }
@@ -186,12 +284,22 @@ struct NNUEWeights {
         };
         // Float tensors must be little-endian float32 with exactly the expected number of elements and enough bytes,
         // checked before any pointer into them is used.
-        auto req_f32 = [&](const std::string& k, size_t expected) -> const float* {
+        // Shapes are compared with size-1 dimensions removed, so (1, 1024, 32) and (1024, 32) both match a
+        // one-bucket network, while a transposed (32, 1024) is rejected.
+        auto squeeze = [](const std::vector<size_t>& sh) {
+            std::vector<size_t> out;
+            for (size_t d : sh) if (d != 1) out.push_back(d);
+            return out;
+        };
+        auto req_f32 = [&](const std::string& k, const std::vector<size_t>& shape) -> const float* {
             const NpyArray& a = req(k);
             if (a.descr != "<f4")
                 throw std::runtime_error("Array '" + k + "' must be float32 (<f4) in " + path);
-            if (a.num_elements() != expected || a.data.size() < expected * sizeof(float))
-                throw std::runtime_error("Array '" + k + "' has the wrong size in " + path);
+            size_t expected = 1;
+            for (size_t d : shape) expected *= d;
+            if (squeeze(a.shape) != squeeze(shape) || a.num_elements() != expected ||
+                a.data.size() < expected * sizeof(float))
+                throw std::runtime_error("Array '" + k + "' has the wrong shape in " + path);
             return a.as<float>();
         };
         auto opt_int = [&](const std::string& k, int def_val) -> int {
@@ -220,14 +328,24 @@ struct NNUEWeights {
         const size_t OB = static_cast<size_t>(n_out_buckets);
 
         // Validate every required tensor before changing any member, so a bad file leaves nothing half-loaded.
-        const float* w1_f   = req_f32("W1", size_t(NNUE_N_BUCKETS) * NNUE_N_FEAT * H);
-        const float* b1_f   = req_f32("b1", size_t(H));
-        const float* w2_all = req_f32("W2", OB * 2 * H * 32);
-        const float* b2_all = req_f32("b2", OB * 32);
-        const float* w3_all = req_f32("W3", OB * 32 * 32);
-        const float* b3_all = req_f32("b3", OB * 32);
-        const float* w4_all = req_f32("W4", OB * 32);
-        const float* b4_all = req_f32("b4", OB);
+        const size_t Hs = static_cast<size_t>(H);
+        const float* w1_f   = req_f32("W1", {size_t(NNUE_N_BUCKETS) * NNUE_N_FEAT, Hs});
+        const float* b1_f   = req_f32("b1", {Hs});
+        const float* w2_all = req_f32("W2", {OB, 2 * Hs, 32});
+        const float* b2_all = req_f32("b2", {OB, 32});
+        const float* w3_all = req_f32("W3", {OB, 32, 32});
+        const float* b3_all = req_f32("b3", {OB, 32});
+        const float* w4_all = req_f32("W4", {OB, 32});
+        const float* b4_all = req_f32("b4", {OB});
+        const bool load_threat = opt_int("arch_ver", 3) >= 4 || arrays.count("th_W") != 0;
+        const float* tw_f = nullptr;
+        const float* tb_f = nullptr;
+        const float* tw2_all = nullptr;
+        if (load_threat) {
+            tw_f = req_f32("th_W", {NNUE_TH_N_TOK, NNUE_TH_H});
+            tb_f = req_f32("th_b", {NNUE_TH_H});
+            tw2_all = req_f32("th_W2", {OB, 2 * NNUE_TH_H, 32});
+        }
         hidden = H;
 
         size_t n_w1 = w1.num_elements();
@@ -313,6 +431,62 @@ struct NNUEWeights {
                 b_att_them[ob] = ba[1];
             }
             has_att_head = true;
+        }
+
+        has_threat = load_threat;
+        if (has_threat) {
+            W_th_q.allocate(size_t(NNUE_TH_N_TOK) * NNUE_TH_H);
+            for (size_t i = 0; i < size_t(NNUE_TH_N_TOK) * NNUE_TH_H; ++i) {
+                float v = std::max(-1.0f, std::min(1.0f, tw_f[i])) * NNUE_TH_Q8_F;
+                long q = std::lrintf(v);
+                W_th_q.ptr[i] = static_cast<int8_t>(std::max(-127L, std::min(127L, q)));
+            }
+            for (int j = 0; j < NNUE_TH_H; ++j) {
+                float v = std::max(-1.0f, std::min(1.0f, tb_f[j])) * NNUE_TH_Q8_F;
+                b_th_q[j] = static_cast<int16_t>(std::lrintf(v));
+            }
+
+            const size_t th_stride = size_t(NNUE_TH_CHUNKS) * 128;
+            W2_th_blk_q.allocate(size_t(n_out_buckets) * th_stride);
+            const float th_screlu_dq = static_cast<float>(1 << NNUE_TH_SC_SHIFT) / (NNUE_TH_Q8_F * NNUE_TH_Q8_F);
+
+            for (int ob = 0; ob < n_out_buckets; ++ob) {
+                const float* w2_f = tw2_all + size_t(ob) * size_t(2 * NNUE_TH_H) * 32;
+                int8_t* w2_dst = W2_th_blk_q.ptr + size_t(ob) * th_stride;
+                float inv_scale[32];
+                for (int col = 0; col < 32; ++col) {
+                    float absmax = 1e-8f;
+                    for (int row = 0; row < 2 * NNUE_TH_H; ++row)
+                        absmax = std::max(absmax, std::fabs(w2_f[row * 32 + col]));
+                    float col_scale = absmax / NNUE_QW2_MAX;
+                    inv_scale[col] = 1.0f / col_scale;
+                    w2_th_dequant[ob][col] = col_scale * th_screlu_dq;
+                }
+                for (int c = 0; c < NNUE_TH_CHUNKS; ++c) {
+                    int8_t* blk = w2_dst + size_t(c) * 128;
+                    for (int col = 0; col < 32; ++col) {
+                        float isc = inv_scale[col];
+                        int8_t* dst = blk + col * 4;
+                        for (int r = 0; r < 4; ++r) {
+                            long q = std::lrintf(w2_f[(4 * c + r) * 32 + col] * isc);
+                            dst[r] = static_cast<int8_t>(std::max(-127L, std::min(127L, q)));
+                        }
+                    }
+                }
+            }
+        }
+
+        has_draw_head = false;
+        auto it_wd = arrays.find("W_draw");
+        auto it_bd = arrays.find("b_draw");
+        if (it_wd != arrays.end() && it_bd != arrays.end()) {
+            const float* wd = req_f32("W_draw", {OB, 32});
+            const float* bd = req_f32("b_draw", {OB});
+            for (int ob = 0; ob < n_out_buckets; ++ob) {
+                std::memcpy(W_draw[ob], wd + ob * 32, 32 * sizeof(float));
+                b_draw[ob] = bd[ob];
+            }
+            has_draw_head = true;
         }
     }
 };
@@ -463,8 +637,9 @@ public:
         const int bkt_off = bkt * NNUE_N_FEAT;
         FinnySlot& slot = finny[persp * NNUE_N_BUCKETS + bkt];
 
-        const int16_t* add_ptrs[32];
-        const int16_t* sub_ptrs[32];
+        // FEN input can occupy all 64 squares. Each old or new piece occurs at most once.
+        const int16_t* add_ptrs[64];
+        const int16_t* sub_ptrs[64];
         int n_add = 0, n_sub = 0;
         const int16_t* base_src = nullptr;
 
@@ -719,9 +894,118 @@ public:
         }
     }
 
+    // Compute NNUE v4 threat L2 delta (32 floats) via fast 2-pass att_by[2] + int8 W_th_q (295 KB)
+    inline void eval_threat_l2_delta(const Board& b, int ob, float out[32]) const {
+        ThreatToBags bags;
+        extract_threats_to_u(b, bags);
+        alignas(64) uint8_t act[2 * NNUE_TH_H];
+
+        const int8_t* W = weights->W_th_q.ptr;
+        const int16_t* bq = weights->b_th_q;
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i vmax = _mm256_set1_epi16(NNUE_TH_Q8);
+        const __m256i vrnd = _mm256_set1_epi16(NNUE_TH_SC_ROUND);
+
+        auto accum_pack = [&](const uint16_t* toks, int cnt, uint8_t* dst) {
+            __m256i r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bq + 0));
+            __m256i r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bq + 16));
+            __m256i r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bq + 32));
+            __m256i r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bq + 48));
+            for (int k = 0; k < cnt; ++k) {
+                if (k + 2 < cnt) _mm_prefetch(reinterpret_cast<const char*>(W + size_t(toks[k + 2]) * NNUE_TH_H), _MM_HINT_T0);
+                const __m128i* p = reinterpret_cast<const __m128i*>(W + size_t(toks[k]) * NNUE_TH_H);
+                r0 = _mm256_add_epi16(r0, _mm256_cvtepi8_epi16(_mm_load_si128(p + 0)));
+                r1 = _mm256_add_epi16(r1, _mm256_cvtepi8_epi16(_mm_load_si128(p + 1)));
+                r2 = _mm256_add_epi16(r2, _mm256_cvtepi8_epi16(_mm_load_si128(p + 2)));
+                r3 = _mm256_add_epi16(r3, _mm256_cvtepi8_epi16(_mm_load_si128(p + 3)));
+            }
+            auto pack2 = [&](__m256i lo, __m256i hi, uint8_t* pdst) {
+                lo = _mm256_min_epi16(_mm256_max_epi16(lo, zero), vmax);
+                hi = _mm256_min_epi16(_mm256_max_epi16(hi, zero), vmax);
+                lo = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(lo, lo), vrnd), NNUE_TH_SC_SHIFT);
+                hi = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(hi, hi), vrnd), NNUE_TH_SC_SHIFT);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(pdst),
+                                   _mm256_permute4x64_epi64(_mm256_packus_epi16(lo, hi), 0xD8));
+            };
+            pack2(r0, r1, dst + 0);
+            pack2(r2, r3, dst + 32);
+        };
+
+        const int us = static_cast<int>(b.stm);
+        const int th = us ^ 1;
+        accum_pack(bags.to[us], bags.cnt[us], act);
+        accum_pack(bags.to[th], bags.cnt[th], act + NNUE_TH_H);
+
+        const uint32_t* act32 = reinterpret_cast<const uint32_t*>(act);
+        const int8_t* wbase = weights->W2_th_blk_q.ptr + size_t(ob) * NNUE_TH_CHUNKS * 128;
+        const float* dq = weights->w2_th_dequant[ob];
+
+#if defined(__AVX512BW__)
+        const __m512i ones512 = _mm512_set1_epi16(1);
+        auto dp_512 = [&](__m512i acc, __m512i u8, __m512i i8) -> __m512i {
+#if defined(__AVX512VNNI__)
+            (void)ones512;
+            return _mm512_dpbusd_epi32(acc, u8, i8);
+#else
+            return _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_maddubs_epi16(u8, i8), ones512));
+#endif
+        };
+        __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+        __m512i b0 = _mm512_setzero_si512(), b1 = _mm512_setzero_si512();
+        for (int c = 0; c < NNUE_TH_CHUNKS; c += 2) {
+            __m512i in0 = _mm512_set1_epi32(static_cast<int>(act32[c]));
+            __m512i in1 = _mm512_set1_epi32(static_cast<int>(act32[c + 1]));
+            const int8_t* wp0 = wbase + size_t(c) * 128;
+            const int8_t* wp1 = wp0 + 128;
+            a0 = dp_512(a0, in0, _mm512_load_si512(reinterpret_cast<const __m512i*>(wp0)));
+            a1 = dp_512(a1, in0, _mm512_load_si512(reinterpret_cast<const __m512i*>(wp0 + 64)));
+            b0 = dp_512(b0, in1, _mm512_load_si512(reinterpret_cast<const __m512i*>(wp1)));
+            b1 = dp_512(b1, in1, _mm512_load_si512(reinterpret_cast<const __m512i*>(wp1 + 64)));
+        }
+        a0 = _mm512_add_epi32(a0, b0);
+        a1 = _mm512_add_epi32(a1, b1);
+        _mm512_store_ps(out + 0,  _mm512_mul_ps(_mm512_cvtepi32_ps(a0), _mm512_load_ps(dq + 0)));
+        _mm512_store_ps(out + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(a1), _mm512_load_ps(dq + 16)));
+#else
+        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+#if defined(__AVXVNNI__)
+        __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
+        __m256i b2 = _mm256_setzero_si256(), b3 = _mm256_setzero_si256();
+        for (int c = 0; c < NNUE_TH_CHUNKS; c += 2) {
+            __m256i in0 = _mm256_set1_epi32(static_cast<int>(act32[c]));
+            __m256i in1 = _mm256_set1_epi32(static_cast<int>(act32[c + 1]));
+            const __m256i* wp0 = reinterpret_cast<const __m256i*>(wbase + size_t(c) * 128);
+            const __m256i* wp1 = wp0 + 4;
+            a0 = _mm256_dpbusd_epi32(a0, in0, wp0[0]); a1 = _mm256_dpbusd_epi32(a1, in0, wp0[1]);
+            a2 = _mm256_dpbusd_epi32(a2, in0, wp0[2]); a3 = _mm256_dpbusd_epi32(a3, in0, wp0[3]);
+            b0 = _mm256_dpbusd_epi32(b0, in1, wp1[0]); b1 = _mm256_dpbusd_epi32(b1, in1, wp1[1]);
+            b2 = _mm256_dpbusd_epi32(b2, in1, wp1[2]); b3 = _mm256_dpbusd_epi32(b3, in1, wp1[3]);
+        }
+        a0 = _mm256_add_epi32(a0, b0); a1 = _mm256_add_epi32(a1, b1);
+        a2 = _mm256_add_epi32(a2, b2); a3 = _mm256_add_epi32(a3, b3);
+#else
+        const __m256i ones = _mm256_set1_epi16(1);
+        for (int c = 0; c < NNUE_TH_CHUNKS; ++c) {
+            __m256i in = _mm256_set1_epi32(static_cast<int>(act32[c]));
+            const __m256i* wp = reinterpret_cast<const __m256i*>(wbase + size_t(c) * 128);
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(in, wp[0]), ones));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(in, wp[1]), ones));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(in, wp[2]), ones));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(in, wp[3]), ones));
+        }
+#endif
+        _mm256_store_ps(out + 0,  _mm256_mul_ps(_mm256_cvtepi32_ps(a0), _mm256_load_ps(dq + 0)));
+        _mm256_store_ps(out + 8,  _mm256_mul_ps(_mm256_cvtepi32_ps(a1), _mm256_load_ps(dq + 8)));
+        _mm256_store_ps(out + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(a2), _mm256_load_ps(dq + 16)));
+        _mm256_store_ps(out + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(a3), _mm256_load_ps(dq + 24)));
+#endif
+    }
+
     // Quantized uint8 x int8 NNZ-sparse L1->L2 (Stockfish blocked-4 broadcast dpbusd, zero hadd!) + FMA L3->L4
-    // Supports both v2 (1 output bucket, CReLU) and v3 (up to 8 piece-count output buckets, SCReLU) seamlessly.
-    float evaluate_logit(const Board& b, float* out_att_us = nullptr, float* out_att_them = nullptr) {
+    // v2 uses CReLU, v3 adds material buckets and SCReLU, and v4 adds threats before the L2 activation.
+    float evaluate_logit(const Board& b, float* out_att_us = nullptr, float* out_att_them = nullptr,
+                         float* out_draw_z = nullptr) {
         ensure_computed(WHITE, b);
         ensure_computed(BLACK, b);
 
@@ -766,7 +1050,8 @@ public:
                 }
                 __m512i p = _mm512_packus_epi16(v0, v1);
                 p = _mm512_permutexvar_epi64(perm512, p);
-                _mm512_store_si512(reinterpret_cast<__m512i*>(dst + i), p);
+                // The second perspective starts at byte H, a multiple of 32.
+                _mm512_storeu_si512(dst + i, p);
                 uint32_t m16 = static_cast<uint32_t>(_mm512_cmpneq_epi32_mask(p, z512));
                 int c = chunk_off + (i >> 2);
                 push_nnz8(m16 & 0xFFu, c);
@@ -890,6 +1175,12 @@ public:
         const __m512 one_f16  = _mm512_set1_ps(1.0f);
         __m512 f0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc0), _mm512_load_ps(w2_dq),      _mm512_load_ps(b2_p));
         __m512 f1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc1), _mm512_load_ps(w2_dq + 16), _mm512_load_ps(b2_p + 16));
+        if (weights->has_threat) {
+            alignas(64) float th_d[32];
+            eval_threat_l2_delta(b, ob, th_d);
+            f0 = _mm512_add_ps(f0, _mm512_load_ps(th_d));
+            f1 = _mm512_add_ps(f1, _mm512_load_ps(th_d + 16));
+        }
         f0 = _mm512_min_ps(_mm512_max_ps(f0, zero_f16), one_f16);
         f1 = _mm512_min_ps(_mm512_max_ps(f1, zero_f16), one_f16);
         if (weights->act_hidden == 1) {
@@ -950,6 +1241,14 @@ public:
         __m256 f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc1), _mm256_load_ps(w2_dq + 8),  _mm256_load_ps(b2_p + 8));
         __m256 f2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc2), _mm256_load_ps(w2_dq + 16), _mm256_load_ps(b2_p + 16));
         __m256 f3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc3), _mm256_load_ps(w2_dq + 24), _mm256_load_ps(b2_p + 24));
+        if (weights->has_threat) {
+            alignas(64) float th_d[32];
+            eval_threat_l2_delta(b, ob, th_d);
+            f0 = _mm256_add_ps(f0, _mm256_load_ps(th_d + 0));
+            f1 = _mm256_add_ps(f1, _mm256_load_ps(th_d + 8));
+            f2 = _mm256_add_ps(f2, _mm256_load_ps(th_d + 16));
+            f3 = _mm256_add_ps(f3, _mm256_load_ps(th_d + 24));
+        }
         f0 = _mm256_min_ps(_mm256_max_ps(f0, zero_f8), one_f8);
         f1 = _mm256_min_ps(_mm256_max_ps(f1, zero_f8), one_f8);
         f2 = _mm256_min_ps(_mm256_max_ps(f2, zero_f8), one_f8);
@@ -994,6 +1293,11 @@ public:
                                          _mm512_mul_ps(zt0, _mm512_load_ps(weights->W_att_them[ob] + 0)));
             *out_att_us   = std::max(0.0f, _mm512_reduce_add_ps(zau) + weights->b_att_us[ob]) * 1000.0f;
             *out_att_them = std::max(0.0f, _mm512_reduce_add_ps(zat) + weights->b_att_them[ob]) * 1000.0f;
+        }
+        if (out_draw_z && weights->has_draw_head) {
+            __m512 zdr = _mm512_fmadd_ps(zt1, _mm512_load_ps(weights->W_draw[ob] + 16),
+                                         _mm512_mul_ps(zt0, _mm512_load_ps(weights->W_draw[ob] + 0)));
+            *out_draw_z = _mm512_reduce_add_ps(zdr) + weights->b_draw[ob];
         }
         return logit;
 #else
@@ -1052,6 +1356,13 @@ public:
 
             *out_att_us   = std::max(0.0f, hsum256(au) + weights->b_att_us[ob]) * 1000.0f;
             *out_att_them = std::max(0.0f, hsum256(at) + weights->b_att_them[ob]) * 1000.0f;
+        }
+        if (out_draw_z && weights->has_draw_head) {
+            __m256 dz = _mm256_mul_ps(t0, _mm256_load_ps(weights->W_draw[ob] + 0));
+            dz = _mm256_fmadd_ps(t1, _mm256_load_ps(weights->W_draw[ob] + 8),  dz);
+            dz = _mm256_fmadd_ps(t2, _mm256_load_ps(weights->W_draw[ob] + 16), dz);
+            dz = _mm256_fmadd_ps(t3, _mm256_load_ps(weights->W_draw[ob] + 24), dz);
+            *out_draw_z = hsum256(dz) + weights->b_draw[ob];
         }
         return logit;
 #endif

@@ -1262,7 +1262,12 @@ public:
         return false;
     }
 
-    // Static Exchange Evaluation: returns true if SEE(m) >= threshold
+    // Static Exchange Evaluation: returns true if SEE(m) >= threshold.
+    //
+    // Adapted from Stockfish's Position::see_ge (swap-off loop, parity toggle and king-capture handling), with
+    // en-passant and promotion handling added and Stockfish's pinned-attacker filter left out. Stockfish is:
+    //   Copyright (C) 2004-2026 The Stockfish developers (see https://github.com/official-stockfish/Stockfish)
+    //   Free software under the GNU General Public License, version 3 or (at your option) any later version.
     bool see_ge(Move m, int threshold) const {
         static constexpr int SEE_VAL[7] = {0, 100, 320, 330, 500, 900, 20000};
         uint16_t fl = move_flags(m);

@@ -80,6 +80,15 @@ inline NpyArray parse_npy_bytes(const uint8_t* bytes, size_t len) {
     std::string hdr(reinterpret_cast<const char*>(bytes + hdr_off), hdr_len);
 
     NpyArray arr;
+    // Only C (row-major) order is supported: a Fortran-order array has the same shape but its values in a
+    // different order, which would silently scramble the weights.
+    size_t fpos = hdr.find("fortran_order");
+    if (fpos != std::string::npos) {
+        size_t colon = hdr.find(':', fpos);
+        size_t val = (colon == std::string::npos) ? std::string::npos : hdr.find_first_not_of(' ', colon + 1);
+        if (val != std::string::npos && hdr.compare(val, 4, "True") == 0)
+            throw std::runtime_error("Fortran-order (column-major) arrays are not supported; save with C order");
+    }
     // Parse 'descr'
     size_t dpos = hdr.find("'descr'");
     if (dpos == std::string::npos) dpos = hdr.find("\"descr\"");
@@ -151,6 +160,7 @@ inline std::unordered_map<std::string, NpyArray> load_npz_from_memory(const uint
         if (pos + 46 > fsize || rd32(data + pos) != 0x02014b50U)
             throw std::runtime_error("Corrupt ZIP central directory in: " + label);
         uint16_t method    = rd16(data + pos + 10);
+        uint32_t want_crc  = rd32(data + pos + 16);
         uint32_t comp_sz   = rd32(data + pos + 20);
         uint32_t uncomp_sz = rd32(data + pos + 24);
         uint16_t name_len  = rd16(data + pos + 28);
@@ -179,7 +189,12 @@ inline std::unordered_map<std::string, NpyArray> load_npz_from_memory(const uint
         if (key.size() > 4 && key.substr(key.size() - 4) == ".npy")
             key = key.substr(0, key.size() - 4);
 
+        auto check_crc = [&](const uint8_t* p, size_t n) {
+            uint32_t got = static_cast<uint32_t>(crc32(0L, p, static_cast<uInt>(n)));
+            if (got != want_crc) throw std::runtime_error("CRC mismatch (damaged file) in " + fname + " of: " + label);
+        };
         if (method == 0) {
+            check_crc(data + data_pos, uncomp_sz);
             result[key] = parse_npy_bytes(data + data_pos, uncomp_sz);
         } else if (method == 8) {
             std::vector<uint8_t> raw(uncomp_sz);
@@ -191,9 +206,11 @@ inline std::unordered_map<std::string, NpyArray> load_npz_from_memory(const uint
             if (inflateInit2(&zs, -MAX_WBITS) != Z_OK)
                 throw std::runtime_error("inflateInit2 failed");
             int ret = inflate(&zs, Z_FINISH);
+            const uLong out_len = zs.total_out;
             inflateEnd(&zs);
-            if (ret != Z_STREAM_END)
+            if (ret != Z_STREAM_END || out_len != uncomp_sz)
                 throw std::runtime_error("Deflate decompression failed on " + fname);
+            check_crc(raw.data(), uncomp_sz);
             result[key] = parse_npy_bytes(raw.data(), uncomp_sz);
         } else {
             throw std::runtime_error("Unsupported ZIP compression method in " + fname);

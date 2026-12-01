@@ -211,6 +211,26 @@ public:
     uint64_t poll_mask = 1023;
 
     bool strict_node_limit = false;
+    int move_overhead_ms = 10;      // UCI Move Overhead: extra time held back per move for GUI/network lag
+    // Static-eval cache (found by Gemini 4 Neon): 64K x 8 bytes = 512 KB, L2-resident. Each slot holds the top 48
+    // key bits + a 16-bit score; with the 16-bit slot index that is the full 64-bit key, so a hit returns exactly the
+    // same evaluation. Cleared whenever the evaluation function can change (new game, net, options, side).
+    static constexpr size_t EVAL_CACHE_SIZE = size_t(1) << 16;
+    std::vector<uint64_t> eval_cache = std::vector<uint64_t>(EVAL_CACHE_SIZE, 0);
+    bool use_eval_cache = true;     // UCI EvalCache
+    inline void clear_eval_cache() { std::fill(eval_cache.begin(), eval_cache.end(), 0); }
+
+    bool draw_aware = false;        // v2.0 experiment (UCI DrawAware): learned draw-probability contempt
+    bool sacrifice_search = false;  // v2.0 experiment (UCI SacrificeSearch): losing captures ordered among quiets,
+                                    // pawn levers exempt from shallow SEE pruning
+    int draw_weight = 100;          // UCI DrawWeight: DrawAware penalty in percent of Contempt
+
+    // A pawn "lever": a pawn capture, or a pawn move whose destination attacks an enemy pawn (a break).
+    inline bool is_pawn_lever(const Board& b, Move m) const {
+        if (b.piece_on[move_from(m)] != PAWN) return false;
+        if (move_is_capture(m)) return true;
+        return (attacks::PAWN_ATTACKS[b.stm][move_to(m)] & b.pieces(PAWN, Color(b.stm ^ 1))) != 0;
+    }
     std::vector<Move> root_allow;   // non-empty: only these root moves may be searched (UCI searchmoves)
     inline bool root_allowed(Move m) const {
         return root_allow.empty() || std::find(root_allow.begin(), root_allow.end(), m) != root_allow.end();
@@ -240,6 +260,7 @@ public:
         net = weights;
         nnue.bind(weights);
         tt.clear();
+        clear_eval_cache();
     }
 
     void clear_history() {
@@ -254,6 +275,7 @@ public:
         tt.clear();
         clear_history();
         nnue.invalidate_finny();
+        clear_eval_cache();
         color = NO_COLOR;
     }
 
@@ -288,8 +310,31 @@ public:
 
     // Evaluate board from side-to-move's perspective (centipawns)
     inline int evaluate(const Board& b) {
+        if (net == nullptr || !use_eval_cache) return evaluate_uncached(b);
+        const uint64_t tag = b.key & 0xFFFFFFFFFFFF0000ULL;
+        uint64_t& slot = eval_cache[b.key & (EVAL_CACHE_SIZE - 1)];
+        if (tag != 0 && (slot & 0xFFFFFFFFFFFF0000ULL) == tag)
+            return static_cast<int>(static_cast<int16_t>(slot & 0xFFFFu));
+        const int sc = evaluate_uncached(b);
+        if (sc >= -32767 && sc <= 32767)
+            slot = tag | static_cast<uint16_t>(static_cast<int16_t>(sc));
+        return sc;
+    }
+
+    inline int evaluate_uncached(const Board& b) {
         if (net != nullptr) {
             if (pers.nnue_aggression <= 0.0) {
+                if (draw_aware && net->has_draw_head) {
+                    float z = 0.0f;
+                    float logit = nnue.evaluate_logit(b, nullptr, nullptr, &z);
+                    // Learned contempt: Skyfury's own score drops by Contempt x P(draw), where
+                    // P(draw) = 2 min(E, 1-E) sigmoid(z); a certain draw costs what an actual repetition costs.
+                    float e = 1.0f / (1.0f + std::exp(-logit));
+                    float d = 2.0f * std::min(e, 1.0f - e) / (1.0f + std::exp(-z));
+                    int penalty = static_cast<int>(pers.contempt * d * draw_weight / 100);
+                    int cp = static_cast<int>(NNUE_CP_SCALE * logit) + nnue_tempo;
+                    return (b.stm == color) ? cp - penalty : cp + penalty;
+                }
                 float logit = nnue.evaluate_logit(b);
                 return static_cast<int>(NNUE_CP_SCALE * logit) + nnue_tempo;
             }
@@ -376,7 +421,10 @@ public:
                 if (victim == NO_PIECE) victim = PAWN; // en passant
                 PieceType attacker = b.piece_on[move_from(m)];
                 int mvv = 10 * PIECE_VAL[victim] - PIECE_VAL[attacker] / 10;
-                scores[i] = b.see_ge(m, 0) ? (1000000 + mvv) : (-1000000 + mvv);
+                if (b.see_ge(m, 0))
+                    scores[i] = 1000000 + mvv;
+                else
+                    scores[i] = sacrifice_search ? mvv : (-1000000 + mvv);   // among quiets vs. at the bottom
             } else if (move_is_promo(m)) {
                 scores[i] = (move_promo_piece(m) == QUEEN) ? 950000 : 850000;
             } else if (m == k0) {
@@ -706,7 +754,8 @@ public:
                         want_prune = true;
                     }
                 }
-                if (!want_prune && depth <= 6 && !b.see_ge(m, quiet ? -65 * depth : -95 * depth)) {
+                if (!want_prune && depth <= 6 && !(sacrifice_search && is_pawn_lever(b, m)) &&
+                    !b.see_ge(m, quiet ? -65 * depth : -95 * depth)) {
                     want_prune = true;
                 }
                 if (want_prune && !b.gives_check(m)) {
@@ -806,6 +855,7 @@ public:
         start_tp = std::chrono::steady_clock::now();
         if (color != b.stm) {
             tt.clear(); // eval is asymmetric, so TT and correction history are side-specific
+            clear_eval_cache();
             std::memset(pawn_corr, 0, sizeof(pawn_corr));
             color = b.stm;
         }
@@ -834,6 +884,7 @@ public:
         } else if (limits.wtime_ms >= 0 || limits.btime_ms >= 0) {
             double t = ((b.stm == WHITE) ? limits.wtime_ms : limits.btime_ms) / 1000.0;
             if (t < 0) t = 60.0; // only the other side's clock was given (UCI parsing clamps given clocks to >= 0)
+            t = std::max(0.0, t - move_overhead_ms / 1000.0);
             int inc_ms = (b.stm == WHITE) ? limits.winc_ms : limits.binc_ms;
             double inc = std::max(0, inc_ms) / 1000.0;
             // Reserve 30 ms normally (on tiny clocks at least half, up to 30 ms), and never less than 2% of the clock

@@ -45,7 +45,7 @@
 #include <vector>
 
 #ifndef SKYFURY_VERSION
-#define SKYFURY_VERSION "1.0"
+#define SKYFURY_VERSION "2.0"
 #endif
 
 using namespace skyfury;
@@ -145,16 +145,17 @@ static int cmd_perft() {
 // Benchmark mode
 // --------------------------------------------------------------------------
 static int cmd_bench(int argc, char** argv) {
-    int depth = 5;
+    int depth = 10;   // "skyfury bench" = the documented reference (depth 10)
     std::string net_path = "";
-    int repeat = 3;
-    int cpu = 2;
+    int repeat = 1;
+    int cpu = -1;     // no CPU pinning unless --cpu N is given
     double nnue_agg = 0.0; // 0.0 = raw network evaluation (the default play setting)
     bool use_pawn_corr = false;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--depth" && i + 1 < argc) depth = std::atoi(argv[++i]);
+        else if (i == 2 && !a.empty() && std::isdigit(static_cast<unsigned char>(a[0]))) depth = std::atoi(a.c_str());
         else if (a == "--net" && i + 1 < argc) net_path = argv[++i];
         else if (a == "--repeat" && i + 1 < argc) repeat = std::atoi(argv[++i]);
         else if (a == "--cpu" && i + 1 < argc) cpu = std::atoi(argv[++i]);
@@ -393,6 +394,11 @@ static int cmd_uci(const std::string& initial_net_path) {
                  "option name QuietChecks type check default true\n"
                  "option name NNUEAggression type spin default 0 min 0 max 200\n"
                  "option name UsePawnCorrHist type check default false\n"
+                 "option name Move Overhead type spin default 10 min 0 max 5000\n"
+                 "option name SacrificeSearch type check default false\n"
+                 "option name DrawAware type check default false\n"
+                 "option name EvalCache type check default true\n"
+                 "option name DrawWeight type spin default 100 min 0 max 400\n"
                  "uciok\n");
         } else if (cmd == "isready") {
             emit("readyok\n");
@@ -419,7 +425,7 @@ static int cmd_uci(const std::string& initial_net_path) {
                 const bool val_true = (val_lc == "true" || val_lc == "1");
                 bool known = true;
                 if (name == "evalfile") {
-                    if (val_str.empty() || val_str == "<empty>" || val_lc == "default") {
+                    if (val_lc.empty() || val_lc == "<empty>" || val_lc == "default") {
                         try {
                             load_default_net();
                             engine.set_net(net.get());
@@ -461,6 +467,16 @@ static int cmd_uci(const std::string& initial_net_path) {
                     engine.pers.own_pawn = spin(val_str, 50, 150);
                 } else if (name == "ownqueen") {
                     engine.pers.own_queen = spin(val_str, 700, 1200);
+                } else if (name == "sacrificesearch") {
+                    engine.sacrifice_search = val_true;
+                } else if (name == "drawweight") {
+                    engine.draw_weight = spin(val_str, 0, 400);
+                } else if (name == "evalcache") {
+                    engine.use_eval_cache = val_true;
+                } else if (name == "drawaware") {
+                    engine.draw_aware = val_true;
+                } else if (name == "move overhead") {
+                    engine.move_overhead_ms = spin(val_str, 0, 5000);
                 } else if (name == "nnueaggression") {
                     engine.pers.nnue_aggression = spin(val_str, 0, 200) / 100.0;
                 } else {
@@ -539,10 +555,15 @@ static int cmd_uci(const std::string& initial_net_path) {
                     lim.infinite = true;
                     hold_bestmove = true;
                 } else if (t == "searchmoves") {
+                    size_t given = 0;
                     while (i + 1 < tok.size() && !is_keyword(tok[i + 1])) {
+                        ++given;
                         Move m = board.parse_uci(tok[++i]);
                         if (m != MOVE_NONE) lim.searchmoves.push_back(m);
                     }
+                    if (lim.searchmoves.empty())
+                        emit(given ? "info string searchmoves: none of the moves is legal; searching all moves\n"
+                                   : "info string searchmoves: no moves given; searching all moves\n");
                 }
                 // "mate N" is not supported; it is skipped and the search runs as without it.
             }
@@ -567,10 +588,14 @@ static int cmd_uci(const std::string& initial_net_path) {
             if (worker_active.load()) {
                 emit("info string eval is unavailable during a search; send stop first\n");
             } else {
+                // A diagnostic evaluation may use the opposite perspective to the last search.
+                const Color search_color = engine.color;
                 engine.color = board.stm;
                 if (engine.net) engine.nnue.reset_root(board);
+                const int score = engine.evaluate_uncached(board);
+                engine.color = search_color;
                 std::ostringstream ss;
-                ss << "eval " << engine.evaluate(board) << " cp (symmetric: " << evaluate_symmetric(board) << " cp)\n";
+                ss << "eval " << score << " cp (symmetric: " << evaluate_symmetric(board) << " cp)\n";
                 emit(ss.str());
             }
         } else if (cmd == "d") {
@@ -767,7 +792,29 @@ static int run_main(int argc, char** argv) {
     return 1;
 }
 
+#if defined(_WIN32)
+// Windows 10/11 "power throttling" (EcoQoS, the Task Manager "efficiency mode") applies to processes whose window is
+// minimised or in the background, e.g. an engine started by a bot or a GUI. On hybrid CPUs it moves the threads to
+// the efficiency cores at reduced clocks, which roughly halved search speed on a 13th-gen Intel laptop. Opt out once
+// at start-up. SetProcessInformation is looked up at run time, so the binary still starts where it does not exist.
+static void disable_power_throttling() {
+    struct PowerThrottlingState { ULONG Version, ControlMask, StateMask; };   // PROCESS_POWER_THROTTLING_STATE
+    using SetProcessInformationFn = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32 == nullptr) return;
+    auto fn = reinterpret_cast<SetProcessInformationFn>(
+        reinterpret_cast<void (*)()>(GetProcAddress(k32, "SetProcessInformation")));
+    if (fn == nullptr) return;
+    // Version 1; control EXECUTION_SPEED (0x1) with its state bit clear = "never throttle execution speed".
+    PowerThrottlingState st{1, 0x1, 0};
+    fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, sizeof(st));
+}
+#endif
+
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    disable_power_throttling();
+#endif
     // Report errors (bad files, out of memory, ...) as a message and exit code instead of an abort.
     try {
         return run_main(argc, argv);
